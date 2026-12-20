@@ -21,7 +21,10 @@ def init_db():
 # Initialize DB when app starts
 init_db()
 
-app.secret_key = "your_secret_key_here"
+app.secret_key = os.environ.get(
+    "SECRET_KEY",
+    "local-development-key"
+)
 
 
 # ===========================================================
