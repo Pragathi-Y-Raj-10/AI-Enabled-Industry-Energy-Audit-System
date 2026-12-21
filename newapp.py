@@ -5,7 +5,9 @@ import joblib
 import tensorflow as tf
 import plotly.graph_objects as go
 from sklearn.metrics import r2_score, mean_absolute_error
+from pathlib import Path
 
+BASE_DIR = Path(__file__).resolve().parent
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -19,6 +21,18 @@ st.set_page_config(
     page_icon="⚡",
     layout="wide"
 )
+
+from pathlib import Path
+
+CSS_PATH = Path(__file__).resolve().parent.parent / "static" / "style.css"
+
+if CSS_PATH.exists():
+    with open(CSS_PATH, encoding="utf-8") as css_file:
+        st.markdown(
+            f"<style>{css_file.read()}</style>",
+            unsafe_allow_html=True
+        )
+
 
 # ==========================================
 # CUSTOM CSS
@@ -126,14 +140,22 @@ st.sidebar.caption("Example: Steel_industry_data.csv")
 # ==========================================
 # LOAD MODELS
 # ==========================================
+
 @st.cache_resource
 def load_models():
-    rf = joblib.load("models/energy_model.pkl")
-    ann = tf.keras.models.load_model("models/ann_energy_model.h5", compile=False)
-    scaler = joblib.load("models/scaler.pkl")
+    rf = joblib.load(BASE_DIR / "models" / "energy_model.pkl")
+
+    ann = tf.keras.models.load_model(
+        BASE_DIR / "models" / "ann_energy_model.h5",
+        compile=False
+    )
+
+    scaler = joblib.load(BASE_DIR / "models" / "scaler.pkl")
+
     return rf, ann, scaler
 
 rf_model, ann_model, scaler = load_models()
+
 
 # ==========================================
 # TABS
@@ -153,239 +175,98 @@ if uploaded_file is None:
 
 else:
     # Load data
-    data = pd.read_csv(uploaded_file)
+    
+    try:
+        uploaded_file.seek(0)
+        data = pd.read_csv(uploaded_file, encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            uploaded_file.seek(0)
+            data = pd.read_csv(uploaded_file, encoding="cp1252")
+        except UnicodeDecodeError:
+            uploaded_file.seek(0)
+            data = pd.read_csv(uploaded_file, encoding="latin1")
 
-    # Preprocess
-    X = data.drop(columns=['Usage_kWh', "date", "Date", "DateTime", "Timestamp"], errors="ignore")
+    # Preprocess using the same encoding as training.
+    y = data["Usage_kWh"] if "Usage_kWh" in data.columns else None
+    X = data.drop(columns=['Usage_kWh', 'date', 'Date', 'DateTime', 'Timestamp'], errors='ignore')
     X = pd.get_dummies(X)
-    y = data["Usage_kWh"]
-
-    # Prediction
+    expected = getattr(rf_model if model_choice == "Random Forest" else scaler, "feature_names_in_", None)
+    if expected is not None:
+        missing = [c for c in expected if c not in X.columns]
+        missing_numeric = [c for c in missing if not c.startswith(('WeekStatus_', 'Day_of_week_', 'Load_Type_'))]
+        if missing_numeric:
+            st.error(f"Missing required features: {missing_numeric}")
+            st.stop()
+        X = X.reindex(columns=expected, fill_value=0)
     if model_choice == "Random Forest":
-        data['Predicted_kWh'] = rf_model.predict(X)
+        predictions = rf_model.predict(X)
     else:
-        X_scaled = scaler.transform(X)
-        data['Predicted_kWh'] = ann_model.predict(X_scaled)
+        predictions = ann_model.predict(scaler.transform(X), verbose=0)
+    data['Predicted_kWh'] = np.asarray(predictions).reshape(-1)
+    has_actual = y is not None
+    if has_actual:
+        data['Absolute_Error_kWh'] = (y - data['Predicted_kWh']).abs()
+        denominator = data['Predicted_kWh'].abs().replace(0, np.nan)
+        data['Deviation%'] = data['Absolute_Error_kWh'] / denominator * 100
+        mae = mean_absolute_error(y, data['Predicted_kWh'])
+        r2 = r2_score(y, data['Predicted_kWh']) if len(y) > 1 else np.nan
 
-    # Metrics
-    data['Loss%'] = abs(data['Usage_kWh'] - data['Predicted_kWh']) / data['Predicted_kWh'] * 100
-    avg_loss = data["Loss%"].mean()
-    efficiency = 100 - avg_loss
-    r2 = r2_score(y, data['Predicted_kWh'])
-    mae = mean_absolute_error(y, data['Predicted_kWh'])
-
-    # ==========================================
-    # TAB 1 — OVERVIEW
-    # ==========================================
     with tab1:
         st.markdown("<h2>⚡ AI-Enabled Industrial Energy Audit System</h2>", unsafe_allow_html=True)
-
         with st.expander("Dataset Preview", expanded=True):
             st.dataframe(data.head(10), width="stretch")
-
-        st.subheader("Performance Metrics")
+        st.subheader("Performance Metrics" if has_actual else "Prediction Summary")
         c1, c2, c3, c4 = st.columns(4)
-
-        c1.markdown(f"<div class='metric-card'><h4>Avg Energy Loss</h4><p class='red'>{avg_loss:.2f}%</p></div>", unsafe_allow_html=True)
-        c2.markdown(f"<div class='metric-card'><h4>Avg Efficiency</h4><p class='green'>{efficiency:.2f}%</p></div>", unsafe_allow_html=True)
-        c3.markdown(f"<div class='metric-card'><h4>R² Score</h4><p class='blue'>{r2:.3f}</p></div>", unsafe_allow_html=True)
-        c4.markdown(f"<div class='metric-card'><h4>MAE (kWh)</h4><p class='blue'>{mae:.3f}</p></div>", unsafe_allow_html=True)
-
-    # ==========================================
-    # TAB 2 — PREDICTION RESULTS
-    # ==========================================
-    with tab2:
-        st.subheader(" Detailed Prediction Results")
-        st.dataframe(data[['Usage_kWh', 'Predicted_kWh', 'Loss%']], width="stretch")
-
-        csv = data.to_csv(index=False).encode('utf-8')
-        st.download_button(" Download CSV", csv, "Energy_Audit_Results.csv")
-
-    # ==========================================
-    # TAB 3 — SPLIT GRAPHS (0–110 & 110–200) + FULL DATASET
-    # ==========================================
-    with tab3:
-        st.subheader("Actual vs Predicted Energy Consumption")
-
-        split_index = 110
-
-        # LOW REGION
-        st.markdown("### 🔵 Low Energy Region (0–110 samples)")
-
-        fig_low = go.Figure()
-        fig_low.add_trace(go.Scatter(
-            y=data['Usage_kWh'][:split_index], 
-            mode="lines+markers", 
-            name="Actual",
-            line=dict(color="orange", width=2)
-        ))
-        fig_low.add_trace(go.Scatter(
-            y=data['Predicted_kWh'][:split_index], 
-            mode="lines+markers", 
-            name="Predicted",
-            line=dict(color="royalblue", width=2, dash="dash")
-        ))
-
-        fig_low.update_layout(
-            xaxis_title="Samples (0–110)",
-            yaxis_title="Energy (kWh)",
-            template="plotly_white",
-            hovermode="x unified"
-        )
-
-        st.plotly_chart(fig_low, width="stretch")
-
-        st.divider()
-
-        # HIGH REGION
-        st.markdown("### 🔴 High Energy Region (110–200 samples)")
-
-        fig_high = go.Figure()
-        fig_high.add_trace(go.Scatter(
-            y=data['Usage_kWh'][split_index:200], 
-            mode="lines+markers", 
-            name="Actual",
-            line=dict(color="orange", width=2)
-        ))
-        fig_high.add_trace(go.Scatter(
-            y=data['Predicted_kWh'][split_index:200], 
-            mode="lines+markers", 
-            name="Predicted",
-            line=dict(color="royalblue", width=2, dash="dash")
-        ))
-
-        fig_high.update_layout(
-            xaxis_title="Samples (110–200)",
-            yaxis_title="Energy (kWh)",
-            template="plotly_white",
-            hovermode="x unified"
-        )
-
-        st.plotly_chart(fig_high, width="stretch")
-
-        # ============================
-        # FULL DATASET GRAPH (ADDED)
-        # ============================
-        st.divider()
-        st.markdown("### 🟣 Full Dataset Energy Consumption (0 – Entire Dataset)")
-
-        fig_full = go.Figure()
-        fig_full.add_trace(go.Scatter(
-            y=data['Usage_kWh'],
-            mode="lines+markers",
-            name="Actual",
-            line=dict(color="orange", width=2)
-        ))
-        fig_full.add_trace(go.Scatter(
-            y=data['Predicted_kWh'],
-            mode="lines+markers",
-            name="Predicted",
-            line=dict(color="royalblue", width=2, dash="dash")
-        ))
-
-        fig_full.update_layout(
-            xaxis_title=f"Samples (0–{len(data)})",
-            yaxis_title="Energy (kWh)",
-            template="plotly_white",
-            hovermode="x unified"
-        )
-
-        st.plotly_chart(fig_full, width="stretch")
-
-    # ==========================================
-    # TAB 4 — AI RECOMMENDATIONS (UPGRADED UI)
-    # ==========================================
-    with tab4:
-        st.subheader(" AI Recommendations")
-
-        # Classification based on Loss %
-        def classify_loss(loss):
-            if loss >= 30: return "High Loss"
-            elif loss >= 10: return "Medium Loss"
-            return "Normal"
-
-        data['Category'] = data['Loss%'].apply(classify_loss)
-
-        # Summary counts
-        high_count = (data['Category'] == "High Loss").sum()
-        med_count = (data['Category'] == "Medium Loss").sum()
-        normal_count = (data['Category'] == "Normal").sum()
-
-        st.markdown("### Summary of Energy Efficiency")
-
-        s1, s2, s3 = st.columns(3)
-        s1.markdown(f"""
-            <div class='metric-card' style='border-left: 6px solid #dc3545;'>
-                <h4 style='color:#dc3545;'>High Loss</h4>
-                <p style='font-size:24px;font-weight:700;'>{high_count}</p>
-            </div>
-        """, unsafe_allow_html=True)
-
-        s2.markdown(f"""
-            <div class='metric-card' style='border-left: 6px solid #ffc107;'>
-                <h4 style='color:#d39e00;'>Medium Loss</h4>
-                <p style='font-size:24px;font-weight:700;'>{med_count}</p>
-            </div>
-        """, unsafe_allow_html=True)
-
-        s3.markdown(f"""
-            <div class='metric-card' style='border-left: 6px solid #198754;'>
-                <h4 style='color:#198754;'>Normal</h4>
-                <p style='font-size:24px;font-weight:700;'>{normal_count}</p>
-            </div>
-        """, unsafe_allow_html=True)
-
-        st.divider()
-
-        # AI Recommendation logic
-        def final_recommendation(row):
-            if row['Category'] == "High Loss":
-                if row.get('Lagging_Current_Power_Factor', 1) < 0.85:
-                    return "Increase power factor using capacitor banks."
-                if row.get('CO2(tCO2)', 0) > 50:
-                    return "Reduce furnace emissions—check burner efficiency."
-                if row.get('Load_Type', 0) == 2:
-                    return "Heavy-load imbalance detected. Inspect motors & drives."
-                return "Major inefficiency detected. Inspect machinery."
-
-            elif row['Category'] == "Medium Loss":
-                return "⚠️ Moderate loss—optimize load distribution."
-
-            return "✅ Operating efficiently."
-
-        data["Recommendation"] = data.apply(final_recommendation, axis=1)
-
-        st.markdown("### 📋 Detailed Recommendations (Color Coded)")
-
-        styled_df = data[['Usage_kWh', 'Predicted_kWh', 'Loss%', 'Category', 'Recommendation']].copy()
-
-        def color_rows(row):
-            if row['Category'] == "High Loss":
-                return ['background-color: #f8d7da'] * len(row)
-            elif row['Category'] == "Medium Loss":
-                return ['background-color: #fff3cd'] * len(row)
-            else:
-                return ['background-color: #d1e7dd'] * len(row)
-
-        st.dataframe(styled_df.style.apply(color_rows, axis=1), width="stretch")
-
-        st.divider()
-
-        st.markdown("### AI Insights Summary")
-
-        if high_count: 
-            st.markdown(f"- 🔴 **{high_count} high-loss samples detected – urgent attention required.**")
-        if med_count: 
-            st.markdown(f"- 🟡 **{med_count} moderate-loss samples found – improvements possible.**")
-        if normal_count: 
-            st.markdown(f"- 🟢 **{normal_count} samples are efficient – systems normal.**")
-
-        if avg_loss > 25:
-            st.markdown("Overall energy loss is high. Recommend immediate audit.")
-        elif avg_loss > 10:
-            st.markdown("Overall energy loss is moderate. Optimization suggested.")
+        c1.metric("Samples", len(data))
+        c2.metric("Average predicted kWh", f"{data['Predicted_kWh'].mean():.2f}")
+        if has_actual:
+            c3.metric("R² Score", f"{r2:.3f}")
+            c4.metric("MAE (kWh)", f"{mae:.3f}")
         else:
-            st.markdown("Overall system efficiency is good.")
+            c3.metric("Total predicted kWh", f"{data['Predicted_kWh'].sum():.2f}")
+            c4.metric("Peak predicted kWh", f"{data['Predicted_kWh'].max():.2f}")
+            st.info("Prediction-only mode: actual energy values are not required.")
+
+    with tab2:
+        st.subheader("Detailed Prediction Results")
+        cols = ['Usage_kWh', 'Predicted_kWh', 'Deviation%'] if has_actual else list(data.columns)
+        st.dataframe(data[cols], width="stretch")
+        st.download_button("Download CSV", data.to_csv(index=False).encode('utf-8'), "Energy_Audit_Results.csv")
+
+    with tab3:
+        st.subheader("Actual vs Predicted Energy Consumption" if has_actual else "Predicted Energy Consumption")
+        for title, start, end in [("First 110 samples", 0, 110), ("Samples 110–200", 110, 200), ("Full dataset", 0, len(data))]:
+            subset = data.iloc[start:end]
+            if subset.empty:
+                continue
+            st.markdown(f"### {title}")
+            fig = go.Figure()
+            if has_actual:
+                fig.add_trace(go.Scatter(x=subset.index, y=subset['Usage_kWh'], mode='lines+markers', name='Actual', line=dict(color='orange')))
+            fig.add_trace(go.Scatter(x=subset.index, y=subset['Predicted_kWh'], mode='lines+markers', name='Predicted', line=dict(color='royalblue', dash='dash')))
+            fig.update_layout(xaxis_title='Samples', yaxis_title='Energy (kWh)', template='plotly_white', hovermode='x unified')
+            st.plotly_chart(fig, width='stretch', key=f'energy_{title}')
+
+    with tab4:
+        st.subheader("Energy Recommendations")
+        if has_actual:
+            st.caption("Prediction deviation is not a measurement of physical energy loss or efficiency.")
+            def classify(value):
+                if pd.isna(value): return 'Unavailable'
+                if value >= 30: return 'High deviation'
+                if value >= 10: return 'Medium deviation'
+                return 'Low deviation'
+            data['Category'] = data['Deviation%'].apply(classify)
+            data['Recommendation'] = data['Category'].map({'High deviation': 'Investigate operating conditions and model error.', 'Medium deviation': 'Review load and measurement conditions.', 'Low deviation': 'Continue monitoring.', 'Unavailable': 'Review zero prediction.'})
+            st.dataframe(data[['Usage_kWh', 'Predicted_kWh', 'Deviation%', 'Category', 'Recommendation']], width='stretch')
+        else:
+            st.info("Actual readings are needed to assess prediction deviation. These suggestions identify relatively high predicted consumption, not measured energy loss.")
+            threshold = data['Predicted_kWh'].quantile(0.90)
+            high = data.loc[data['Predicted_kWh'] >= threshold].copy()
+            st.metric("90th percentile predicted kWh", f"{threshold:.2f}")
+            st.write("Review high predicted consumption periods for load scheduling and equipment checks.")
+            st.dataframe(high.sort_values('Predicted_kWh', ascending=False), width='stretch')
 
 # ==========================================
 # FOOTER
